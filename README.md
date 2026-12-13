@@ -41,6 +41,5 @@ Tests: `python -m unittest discover`
 
 ## Related
 
-[soy-diffusion](https://github.com/clankerabuse/soy-diffusion) trains an SDXL
-LoRA on a Soybrary library; the model is on
+An SDXL LoRA trained on a Soybrary library is available on
 [Hugging Face](https://huggingface.co/ChineseWhiteGuy/soy_diffusion).

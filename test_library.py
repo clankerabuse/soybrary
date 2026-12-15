@@ -89,7 +89,7 @@ class TestDatabase(unittest.TestCase):
         row = self.db.conn.execute(
             "SELECT variant, subvariant, tags, width, height, file_size, uploader,"
             " last_scraped, error_message FROM posts WHERE id = 101").fetchone()
-        self.assertEqual(row[:3], ("v1", "sv1", "a b"))
+        self.assertEqual(row[:3], ("v1", "sv1", "a b png"))
         self.assertEqual(row[3:6], (800, 600, 12345))
         self.assertEqual(row[6], "alice")
         self.assertIsNotNone(row[7])

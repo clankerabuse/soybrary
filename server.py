@@ -36,6 +36,24 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+class IgnoreLocalModelProbe(logging.Filter):
+    """Keep unrelated access logs while omitting failed local model probes."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if not isinstance(args, tuple) or len(args) != 5:
+            return True
+        client, method, path, _version, status = args
+        return not (
+            isinstance(client, str)
+            and (client.startswith("127.0.0.1:") or client.startswith("[::1]:"))
+            and method == "GET"
+            and path == "/v1/models"
+            and status == 404
+        )
+
+
 STATIC_DIR.mkdir(exist_ok=True)
 library.ensure_dirs()
 
@@ -82,6 +100,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if _scrape_task and not _scrape_task.done():
+            scrape_job.cancel()
+            await _scrape_task
         index_task.cancel()
         if _event_forwarder is not None:
             _event_forwarder.cancel()
@@ -90,6 +111,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
 
 
 @app.get("/")
@@ -147,6 +173,21 @@ def get_thumbnail(post_id: int):
     return FileResponse(generated, media_type="image/jpeg", headers=IMMUTABLE_CACHE)
 
 
+def catalog_total(plan: search.CatalogQuery, conn) -> int:
+    cached = search.cached_count(plan.cache_key)
+    if cached is not None:
+        return cached
+    total = conn.execute(plan.count_sql, plan.params).fetchone()[0]
+    search.store_count(plan.cache_key, total)
+    return total
+
+
+@app.get("/api/count")
+def get_count(q: str = Query(default="")):
+    conn = read_connection()
+    return {"total": catalog_total(search.build_query(q, conn), conn)}
+
+
 @app.get("/api/posts")
 def get_posts(
     q: str = Query(default=""),
@@ -157,21 +198,8 @@ def get_posts(
     query = (q or "").strip()
     offset = (page - 1) * limit
 
-    def count(plan: search.CatalogQuery) -> int:
-        cached = search.cached_count(plan.cache_key)
-        if cached is not None:
-            return cached
-        total = conn.execute(plan.count_sql, plan.params).fetchone()[0]
-        search.store_count(plan.cache_key, total)
-        return total
-
     plan = search.build_query(query, conn)
-    total = count(plan)
-
-    # Prefix matching can miss a substring the user meant; only then pay for a scan.
-    if total == 0 and plan.used_fts and query:
-        plan = search.build_like_query(query)
-        total = count(plan)
+    total = catalog_total(plan, conn)
 
     posts = []
     if total:
@@ -209,11 +237,13 @@ async def start_scrape(
     global scrape_job, _scrape_task, _event_forwarder
     logger.info("Scrape start request received")
 
-    if scrape_job and scrape_job.running:
+    if _scrape_task and not _scrape_task.done():
         return {"error": "Scrape already running", "status": scrape_job.get_status()}
 
     if start_id is None:
         start_id = await asyncio.to_thread(_resume_start_id)
+        if _scrape_task and not _scrape_task.done():
+            return {"error": "Scrape already running", "status": scrape_job.get_status()}
 
     logger.info(f"Scrape range: {start_id} to {end_id}, limit={limit}, backfill={backfill}")
 
@@ -280,13 +310,13 @@ async def _forward_events(progress_queue: asyncio.Queue):
     try:
         while True:
             event = await progress_queue.get()
+            if isinstance(event, dict) and event.get("type") in ("post_done", "complete"):
+                search.invalidate_counts()
             for q in list(scrape_event_queues):
                 try:
                     q.put_nowait(event)
                 except asyncio.QueueFull:
                     pass  # a stalled browser tab must not stall the scrape
-            if isinstance(event, dict) and event.get("type") in ("post_done", "complete"):
-                search.invalidate_counts()
             if isinstance(event, dict) and event.get("type") == "complete":
                 search.tag_index.dirty = True
                 asyncio.get_running_loop().run_in_executor(None, search.tag_index.build)
@@ -296,9 +326,10 @@ async def _forward_events(progress_queue: asyncio.Queue):
 
 @app.post("/api/scrape/stop")
 async def stop_scrape():
-    if scrape_job and scrape_job.running:
+    if _scrape_task and not _scrape_task.done():
         scrape_job.cancel()
-        return {"message": "Scrape cancellation requested"}
+        await asyncio.shield(_scrape_task)
+        return {"message": "Scrape stopped"}
     return {"message": "No active scrape to stop"}
 
 
@@ -324,6 +355,8 @@ async def events():
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
                     continue
+                if event is None:
+                    return
                 yield f"data: {json.dumps(event)}\n\n"
         except asyncio.CancelledError:
             pass
@@ -343,11 +376,39 @@ async def events():
 
 
 if __name__ == "__main__":
+    import argparse
+    import webbrowser
+
     import uvicorn
 
-    uvicorn.run(
-        app,
-        host=str(config.get("host", "127.0.0.1")),
-        port=int(config.get("port", 8000)),
-        log_level="info",
-    )
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--open-browser", action="store_true")
+    args = parser.parse_args()
+    host = str(config.get("host", "127.0.0.1"))
+    port = int(config.get("port", 8000))
+
+    class GalleryServer(uvicorn.Server):
+        async def shutdown(self, sockets=None):
+            if _scrape_task and not _scrape_task.done():
+                scrape_job.cancel()
+            for queue in list(scrape_event_queues):
+                if queue.full():
+                    queue.get_nowait()
+                queue.put_nowait(None)
+            await super().shutdown(sockets)
+
+        async def startup(self, sockets=None):
+            await super().startup(sockets)
+            if self.started and args.open_browser:
+                address = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+                if ":" in address:
+                    address = f"[{address}]"
+                bound_port = self.servers[0].sockets[0].getsockname()[1]
+                await asyncio.to_thread(webbrowser.open, f"http://{address}:{bound_port}/")
+
+    try:
+        server_config = uvicorn.Config(app, host=host, port=port, timeout_graceful_shutdown=5)
+        logging.getLogger("uvicorn.access").addFilter(IgnoreLocalModelProbe())
+        GalleryServer(server_config).run()
+    except KeyboardInterrupt:
+        pass

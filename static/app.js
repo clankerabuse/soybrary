@@ -44,32 +44,101 @@ let isScraping   = false;
 let selectedIndex = -1;
 let autocompleteAbortController = null;
 let autocompleteRequestId = 0;
+let countRequestId = 0;
+let countRefreshTimer = null;
 
 const LIMIT = 50;
 
-/* Animated previews are only fetched once they are near the viewport — a grid
-   page holds 50 posts and the originals are far heavier than the thumbnails. */
+// Load animated originals only near the viewport.
+const previewPosts = new WeakMap();
+const mediaFormats = new Map();
+let mediaPage = 0;
+let modalMediaRequest = 0;
+
+function declaredKind(post) {
+    const ext = (post.extension || '').toLowerCase();
+    const mime = (post.mime_type || '').toLowerCase();
+    if (ext === 'gif' || mime === 'image/gif') return 'gif';
+    return post.is_video || mime.startsWith('video/') ? 'video' : 'image';
+}
+
+async function resolveMedia(post) {
+    const kind = declaredKind(post);
+    if (kind === 'image') return { kind, url: post.image_url };
+    if (mediaFormats.has(post.id)) return mediaFormats.get(post.id);
+    const page = mediaPage;
+    const task = (async () => {
+        let actual = kind;
+        try {
+            // Some downloads have a video extension but contain GIF data.
+            const res = await fetch(post.image_url, { headers: { Range: 'bytes=0-15' } });
+            if (!res.ok) throw new Error('Media inspection failed');
+            const reader = res.body.getReader();
+            const { value } = await reader.read();
+            await reader.cancel();
+            const head = value || new Uint8Array();
+            const text = String.fromCharCode(...head.slice(0, 12));
+            if (text.startsWith('GIF87a') || text.startsWith('GIF89a')) actual = 'gif';
+            else if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) actual = 'video';
+            else if (text.slice(4, 8) === 'ftyp') actual = 'video';
+            else if (text.startsWith('\x89PNG') || (head[0] === 0xff && head[1] === 0xd8)) actual = 'image';
+
+            if (actual === 'gif' && !/\.gif(?:$|\?)/i.test(post.image_url)) {
+                // Give the decoder the correct MIME type for mislabeled files.
+                const full = await fetch(post.image_url);
+                if (!full.ok) throw new Error('GIF load failed');
+                const blob = new Blob([await full.arrayBuffer()], { type: 'image/gif' });
+                const url = URL.createObjectURL(blob);
+                if (page !== mediaPage) { URL.revokeObjectURL(url); return { kind: actual, url: post.image_url }; }
+                return { kind: actual, url };
+            }
+        } catch (error) {
+            console.warn('Could not inspect media', post.id, error);
+        }
+        return { kind: actual, url: post.image_url };
+    })();
+    mediaFormats.set(post.id, task);
+    return task;
+}
+
+function clearMediaFormats() {
+    ++mediaPage;
+    for (const task of mediaFormats.values()) {
+        task.then(({ url }) => { if (url.startsWith('blob:')) URL.revokeObjectURL(url); });
+    }
+    mediaFormats.clear();
+}
+
 const previewObserver = new IntersectionObserver(
     (entries) => {
         for (const entry of entries) {
-            const media = entry.target;
             if (entry.isIntersecting) {
-                activatePreview(media);
-            } else if (media.tagName === 'VIDEO') {
-                media.pause();
+                activatePreview(entry.target);
+                previewObserver.unobserve(entry.target);
             }
         }
     },
     { threshold: 0.15, rootMargin: '200px' }
 );
 
-function activatePreview(media) {
-    const full = media.dataset.previewSrc;
-    if (full) {
-        delete media.dataset.previewSrc;
-        media.src = full;
+async function activatePreview(wrap) {
+    const post = previewPosts.get(wrap);
+    if (!post) return;
+    const media = await resolveMedia(post);
+    if (!wrap.isConnected) return;
+    const img = wrap.querySelector('img');
+    if (media.kind === 'gif') {
+        wrap.querySelector('.preview-play')?.remove();
+        wrap.querySelector('.preview-fallback')?.remove();
+        img.style.display = '';
+        img.src = media.url;
+    } else if (media.kind === 'video' && !wrap.querySelector('.preview-play')) {
+        const badge = document.createElement('span');
+        badge.className = 'preview-play';
+        badge.textContent = '▶';
+        badge.setAttribute('aria-hidden', 'true');
+        wrap.appendChild(badge);
     }
-    if (media.tagName === 'VIDEO') media.play().catch(() => {});
 }
 
 /* ─── Toast ───────────────────────────────────────────────────────────────────── */
@@ -171,42 +240,47 @@ function createItem(post) {
     const div = document.createElement('div');
     div.className = 'masonry-item';
     div.dataset.id = post.id;
+    div.tabIndex = 0;
+    div.setAttribute('role', 'button');
+    div.setAttribute('aria-label', 'Open post ' + post.id);
     const wrap = createMediaWrap(post);
+    const img = createGridImage(post);
+    const kind = declaredKind(post);
 
-    if (post.is_video) {
-        const video = document.createElement('video');
-        video.className = 'masonry-media';
-        video.dataset.previewSrc = post.image_url;
-        video.poster = post.thumbnail_url;
-        video.muted = true;
-        video.loop = true;
-        video.playsInline = true;
-        video.preload = 'none';
-        video.addEventListener('error', () => removeFailedItem(div, video));
-        bindMediaLoaded(video);
-        wrap.appendChild(video);
-        previewObserver.observe(video);
-    } else if (post.is_gif || (post.extension || '').toLowerCase() === 'gif') {
-        // Start on the thumbnail and swap in the animation once it is on screen.
-        const img = createGridImage(post);
-        img.dataset.previewSrc = post.image_url;
-        img.addEventListener('error', () => {
-            if (img.src.endsWith(post.thumbnail_url)) {
-                removeFailedItem(div, img);
-            } else {
-                img.src = post.thumbnail_url;
-            }
-        });
-        wrap.appendChild(img);
-        previewObserver.observe(img);
-    } else {
-        const img = createGridImage(post);
-        img.addEventListener('error', () => removeFailedItem(div, img));
-        wrap.appendChild(img);
+    img.addEventListener('error', () => {
+        if (kind === 'image') {
+            removeFailedItem(div);
+        } else if (img.src !== absUrl(post.thumbnail_url)) {
+            img.src = post.thumbnail_url;
+        } else {
+            img.style.display = 'none';
+            wrap.classList.add('loaded');
+            const fallback = document.createElement('span');
+            fallback.className = 'preview-fallback';
+            fallback.textContent = 'Preview unavailable';
+            wrap.appendChild(fallback);
+        }
+    });
+    wrap.appendChild(img);
+    if (kind !== 'image') {
+        previewPosts.set(wrap, post);
+        previewObserver.observe(wrap);
+        if (kind === 'video') {
+            const badge = document.createElement('span');
+            badge.className = 'preview-play';
+            badge.textContent = '▶';
+            badge.setAttribute('aria-hidden', 'true');
+            wrap.appendChild(badge);
+        }
     }
-
     div.appendChild(wrap);
     div.addEventListener('click', () => openModal(post));
+    div.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openModal(post);
+        }
+    });
     return div;
 }
 
@@ -301,11 +375,13 @@ async function loadPosts(page = 1) {
     if (isLoading) return;
 
     isLoading = true;
+    const countRequest = ++countRequestId;
     currentPage = page;
     emptyState.classList.add('hidden');
     paginationEl.classList.add('hidden');
     // Drop observations for the outgoing page so they don't pin removed nodes.
     previewObserver.disconnect();
+    clearMediaFormats();
     grid.innerHTML = '';
     loadingIndicator.classList.remove('hidden');
 
@@ -316,7 +392,9 @@ async function loadPosts(page = 1) {
 
         totalPosts = data.total;
         totalPages = Math.max(1, Math.ceil(data.total / LIMIT));
-        statsEl.textContent = `${totalPosts.toLocaleString()} posts`;
+        if (countRequest === countRequestId) {
+            statsEl.textContent = `${totalPosts.toLocaleString()} posts`;
+        }
 
         grid.innerHTML = '';
 
@@ -347,66 +425,70 @@ async function loadPosts(page = 1) {
 
 /* ─── Modal ───────────────────────────────────────────────────────────────────── */
 function openModal(post) {
+    const request = ++modalMediaRequest;
     const imgContainer = modalImg.parentNode;
-    const mediaUrl = absUrl(post.image_url);
-    const thumbUrl = absUrl(post.thumbnail_url);
-
-    // Remove any leftover placeholder or video from a previous post
     imgContainer.querySelector('.modal-no-preview')?.remove();
     const oldVideo = imgContainer.querySelector('.modal-video');
-    if (oldVideo) { oldVideo.pause(); oldVideo.src = ''; oldVideo.remove(); }
+    if (oldVideo) { oldVideo.pause(); oldVideo.removeAttribute('src'); oldVideo.remove(); }
 
-    modalIdBadge.textContent = `#${post.id}`;
+    modalIdBadge.textContent = '#' + post.id;
     modalOpenLink.href = post.image_url;
-    modalOpenLink.title = post.is_video ? 'Open video' : 'Open full image';
-    modalOpenLink.style.display = post.is_video ? 'none' : '';
+    modalOpenLink.title = 'Open original file';
+    modalOpenLink.style.display = '';
 
     const showNoPreview = () => {
+        if (request !== modalMediaRequest) return;
         modalImg.style.display = 'none';
-        let ph = imgContainer.querySelector('.modal-no-preview');
-        if (!ph) {
-            ph = document.createElement('div');
+        if (!imgContainer.querySelector('.modal-no-preview')) {
+            const ph = document.createElement('div');
             ph.className = 'modal-no-preview';
+            ph.innerHTML = '<span class="no-preview-hint">Preview unavailable. Use the open file button to view the original.</span>';
             imgContainer.insertBefore(ph, modalImg);
         }
-        ph.innerHTML = `<span class="no-preview-type">${escapeHtml(fileTypeLabel(post.extension))}</span>` +
-            `<span class="no-preview-id">#${post.id}</span>` +
-            `<span class="no-preview-hint">Preview not available</span>`;
     };
 
     modalImg.onload = null;
-    modalImg.onerror = null;
+    modalImg.onerror = showNoPreview;
+    modalImg.style.display = 'block';
+    modalImg.src = post.thumbnail_url;
 
-    if (post.is_video) {
-        modalImg.style.display = 'none';
-        modalImg.src = '';
-        const video = document.createElement('video');
-        video.className = 'modal-video';
-        video.src = mediaUrl;
-        video.controls = true;
-        video.autoplay = true;
-        video.loop = true;
-        video.playsInline = true;
-        video.onerror = () => {
-            video.remove();
-            showNoPreview();
-        };
-        imgContainer.insertBefore(video, modalImg);
-    } else {
-        // Show thumbnail immediately (same asset as the grid), upgrade to full file when available.
-        modalImg.style.display = 'block';
-        modalImg.src = thumbUrl;
-        modalImg.onerror = () => {
+    resolveMedia(post).then(media => {
+        if (request !== modalMediaRequest) return;
+        if (media.kind === 'video') {
+            imgContainer.querySelector('.modal-no-preview')?.remove();
+            modalImg.style.display = 'none';
             modalImg.onerror = null;
-            showNoPreview();
-        };
-
-        const full = new Image();
-        full.onload = () => {
-            modalImg.src = mediaUrl;
-        };
-        full.src = mediaUrl;
-    }
+            const video = document.createElement('video');
+            video.className = 'modal-video';
+            video.controls = true;
+            video.playsInline = true;
+            video.preload = 'metadata';
+            video.poster = post.thumbnail_url;
+            video.src = media.url;
+            video.onerror = () => {
+                if (request !== modalMediaRequest) return;
+                video.remove();
+                showNoPreview();
+            };
+            imgContainer.insertBefore(video, modalImg);
+            // The browser may require a second click after the format check.
+            video.play().catch(() => {});
+        } else {
+            const full = new Image();
+            full.onload = () => {
+                if (request !== modalMediaRequest) return;
+                imgContainer.querySelector('.modal-no-preview')?.remove();
+                modalImg.onerror = showNoPreview;
+                modalImg.style.display = 'block';
+                modalImg.src = media.url;
+            };
+            full.onerror = () => {
+                // Keep the thumbnail visible if the original cannot be decoded.
+                if (request === modalMediaRequest && !modalImg.naturalWidth) showNoPreview();
+            };
+            full.src = media.url;
+        }
+    }).catch(showNoPreview);
 
     const tagHTML = (post.tags || '')
         .split(' ')
@@ -443,7 +525,7 @@ function openModal(post) {
         <dl class="meta-facts">
             <div class="meta-fact">
                 <dt>Uploader</dt>
-                <dd>${escapeHtml(post.uploader || 'Unknown')}</dd>
+                <dd>${post.uploader ? `<span class="tag uploader-search">${escapeHtml(post.uploader)}</span>` : 'Unknown'}</dd>
             </div>
             <div class="meta-fact meta-fact-inline">
                 <dt>Size</dt>
@@ -460,7 +542,8 @@ function openModal(post) {
     modalMeta.querySelectorAll('.tag').forEach(el => {
         el.addEventListener('click', (e) => {
             e.stopPropagation();
-            const tag = el.textContent;
+            const tag = el.classList.contains('uploader-search')
+                ? 'uploader:"' + el.textContent.replaceAll('"', '') + '"' : el.textContent;
             searchInput.value = tag;
             updateClearButton();
             currentQuery = tag;
@@ -474,6 +557,7 @@ function openModal(post) {
 }
 
 function closeModal() {
+    ++modalMediaRequest;
     modal.classList.add('hidden');
     modalImg.src = '';
     modalImg.style.display = '';
@@ -481,7 +565,7 @@ function closeModal() {
     modalImg.onload = null;
     modalOpenLink.style.display = '';
     const video = modalImg.parentNode.querySelector('.modal-video');
-    if (video) { video.pause(); video.src = ''; video.remove(); }
+    if (video) { video.pause(); video.removeAttribute('src'); video.remove(); }
     document.body.style.overflow = '';
 }
 
@@ -505,6 +589,7 @@ let debounceTimer;
 
 searchInput.addEventListener('input', () => {
     updateClearButton();
+    closeAutocomplete();
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
         updateAutocomplete();
@@ -515,14 +600,14 @@ searchInput.addEventListener('keydown', (e) => {
     const items = autocomplete.querySelectorAll('.autocomplete-item');
 
     if (e.key === 'ArrowDown') {
-        e.preventDefault();
         if (!autocomplete.classList.contains('active') || items.length === 0) return;
+        e.preventDefault();
         selectedIndex = (selectedIndex + 1) % items.length;
         updateSelection(items);
     } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
         if (!autocomplete.classList.contains('active') || items.length === 0) return;
-        selectedIndex = (selectedIndex - 1 + items.length) % items.length;
+        e.preventDefault();
+        selectedIndex = selectedIndex < 0 ? items.length - 1 : (selectedIndex - 1 + items.length) % items.length;
         updateSelection(items);
     } else if (e.key === 'Enter') {
         clearTimeout(debounceTimer);
@@ -530,21 +615,25 @@ searchInput.addEventListener('keydown', (e) => {
             pickItem(items[selectedIndex]);
         } else {
             currentQuery = searchInput.value.trim();
-            autocomplete.classList.remove('active');
-            selectedIndex = -1;
+            closeAutocomplete();
             loadPosts(1);
         }
     } else if (e.key === 'Escape') {
-        autocomplete.classList.remove('active');
-        selectedIndex = -1;
+        closeAutocomplete();
     }
 });
 
 function updateSelection(items) {
     items.forEach((el, i) => {
+        el.setAttribute('aria-selected', String(i === selectedIndex));
         if (i === selectedIndex) {
             el.classList.add('selected');
-            el.scrollIntoView({ block: 'nearest' });
+            searchInput.setAttribute('aria-activedescendant', el.id);
+            const top = el.offsetTop;
+            if (top < autocomplete.scrollTop) autocomplete.scrollTop = top;
+            else if (top + el.offsetHeight > autocomplete.scrollTop + autocomplete.clientHeight) {
+                autocomplete.scrollTop = top + el.offsetHeight - autocomplete.clientHeight;
+            }
         } else {
             el.classList.remove('selected');
         }
@@ -555,139 +644,115 @@ searchClear.addEventListener('click', () => {
     searchInput.value = '';
     updateClearButton();
     currentQuery = '';
-    autocomplete.classList.remove('active');
-    selectedIndex = -1;
+    closeAutocomplete();
     loadPosts(1);
     searchInput.focus();
 });
 
 /* ─── Autocomplete ────────────────────────────────────────────────────────────── */
+function closeAutocomplete() {
+    ++autocompleteRequestId;
+    if (autocompleteAbortController) autocompleteAbortController.abort();
+    autocompleteAbortController = null;
+    autocomplete.classList.remove('active');
+    searchInput.setAttribute('aria-expanded', 'false');
+    searchInput.removeAttribute('aria-activedescendant');
+    selectedIndex = -1;
+}
+
+function searchToken() {
+    const value = searchInput.value;
+    const caret = searchInput.selectionStart ?? value.length;
+    const tokens = [...value.matchAll(/(?:[^\s"]+|"[^"]*(?:"|$))+/g)];
+    const found = tokens.find(t => t.index <= caret && caret <= t.index + t[0].length);
+    const start = found ? found.index : caret;
+    const word = found ? found[0] : '';
+    const before = word.slice(0, caret - start);
+    const match = word.match(/^(variant:|subvariant:|uploader:|tag:|id:)/i);
+    const qualifier = match ? match[0].toLowerCase() : '';
+    return {
+        start,
+        end: start + word.length,
+        qualifier,
+        prefix: word.slice(qualifier.length),
+        lookup: before
+    };
+}
+
 async function updateAutocomplete() {
-    const val = searchInput.value;
-    const words = val.trim().split(/\s+/);
-    const last = words[words.length - 1];
-
-    // Detect prefix type (variant:, subvariant:)
-    let prefixType = null;
-    let searchPrefix = last;
-    if (last.startsWith('variant:') && last.length > 8) {
-        prefixType = 'variant';
-        searchPrefix = last.substring(8);
-    } else if (last.startsWith('subvariant:') && last.length > 11) {
-        prefixType = 'subvariant';
-        searchPrefix = last.substring(11);
-    }
-
-    // Hide autocomplete if the current word is empty
-    if (!searchPrefix || searchPrefix.length < 1) {
-        if (autocompleteAbortController) {
-            autocompleteAbortController.abort();
-            autocompleteAbortController = null;
-        }
-        autocomplete.classList.remove('active');
-        selectedIndex = -1;
-        return;
-    }
+    const token = searchToken();
+    if (!token.prefix || !token.lookup.slice(token.qualifier.length)) return;
 
     const requestId = ++autocompleteRequestId;
-    const requestedPrefix = searchPrefix.toLowerCase();
-
-    if (autocompleteAbortController) {
-        autocompleteAbortController.abort();
-    }
+    if (autocompleteAbortController) autocompleteAbortController.abort();
     autocompleteAbortController = new AbortController();
 
     try {
-        const res = await fetch(`/api/tags?prefix=${encodeURIComponent(searchPrefix)}`, {
-            signal: autocompleteAbortController.signal,
+        // The tag index stores qualified variants under their full prefix.
+        const lookup = token.qualifier + token.lookup.slice(token.qualifier.length);
+        const res = await fetch('/api/tags?prefix=' + encodeURIComponent(lookup), {
+            signal: autocompleteAbortController.signal
         });
         if (!res.ok) return;
         const data = await res.json();
+        const latest = searchToken();
+        if (requestId !== autocompleteRequestId || document.activeElement !== searchInput ||
+            latest.start !== token.start || latest.end !== token.end ||
+            latest.lookup !== token.lookup || latest.qualifier !== token.qualifier) return;
 
-        // Discard stale responses
-        if (requestId !== autocompleteRequestId) return;
-        const latestWords = searchInput.value.trim().split(/\s+/);
-        const latestLast = latestWords[latestWords.length - 1] || '';
-        let latestPrefix = null;
-        let latestSearchPrefix = latestLast;
-        if (latestLast.startsWith('variant:') && latestLast.length > 8) {
-            latestPrefix = 'variant';
-            latestSearchPrefix = latestLast.substring(8);
-        } else if (latestLast.startsWith('subvariant:') && latestLast.length > 11) {
-            latestPrefix = 'subvariant';
-            latestSearchPrefix = latestLast.substring(11);
-        }
-        if (latestSearchPrefix.toLowerCase() !== requestedPrefix) return;
-
-        // Filter results by prefix type if applicable
-        let filteredTags = data.tags || [];
-        if (prefixType === 'variant') {
-            filteredTags = filteredTags.filter(t => t.startsWith('variant:')).map(t => t.substring(8));
-        } else if (prefixType === 'subvariant') {
-            filteredTags = filteredTags.filter(t => t.startsWith('subvariant:')).map(t => t.substring(11));
-        } else {
-            // For general search, exclude prefixed entries from showing without prefix
-            filteredTags = filteredTags.filter(t => !t.startsWith('variant:') && !t.startsWith('subvariant:'));
-        }
-
-        if (!filteredTags.length) {
-            autocomplete.classList.remove('active');
-            selectedIndex = -1;
-            return;
-        }
+        const tags = (data.tags || []).filter(t =>
+            token.qualifier ? t.startsWith(token.qualifier) :
+                !t.startsWith('variant:') && !t.startsWith('subvariant:') && !t.startsWith('uploader:')
+        );
+        if (!tags.length) return;
 
         selectedIndex = -1;
-        autocomplete.innerHTML = filteredTags
-            .map(t => {
-                const displayText = prefixType ? t : t;
-                const prefixClass = prefixType ? `autocomplete-${prefixType}` : '';
-                return `<div class="autocomplete-item ${prefixClass}" role="option" tabindex="-1">${escapeHtml(displayText)}</div>`;
-            })
-            .join('');
-        autocomplete.classList.add('active');
-
-        autocomplete.querySelectorAll('.autocomplete-item').forEach((el) => {
-            el.addEventListener('mousedown', (e) => {
-                e.preventDefault();
-                pickItem(el);
-            });
+        autocomplete.replaceChildren();
+        tags.forEach((tag, index) => {
+            const item = document.createElement('div');
+            item.className = 'autocomplete-item';
+            item.id = 'tag-option-' + index;
+            item.setAttribute('role', 'option');
+            item.setAttribute('aria-selected', 'false');
+            item.textContent = tag;
+            item.addEventListener('pointerdown', e => e.preventDefault());
+            item.addEventListener('click', () => pickItem(item));
+            autocomplete.appendChild(item);
         });
+        autocomplete.scrollTop = 0;
+        autocomplete.classList.add('active');
+        searchInput.setAttribute('aria-expanded', 'true');
     } catch (e) {
-        if (e.name !== 'AbortError') {
-            console.error('Autocomplete error:', e);
-        }
+        if (e.name !== 'AbortError') console.error('Autocomplete error:', e);
     }
 }
 
 function pickItem(el) {
     clearTimeout(debounceTimer);
-    const val = searchInput.value;
-    const words = val.trim().split(/\s+/);
-    const last = words[words.length - 1];
-    const selectedTag = el.textContent;
-
-    // Reconstruct with prefix if applicable
-    let replacement = selectedTag;
-    if (last.startsWith('variant:') && last.length > 8) {
-        replacement = `variant:${selectedTag}`;
-    } else if (last.startsWith('subvariant:') && last.length > 11) {
-        replacement = `subvariant:${selectedTag}`;
-    }
-
-    words[words.length - 1] = replacement;
-    searchInput.value = words.join(' ') + ' ';
-    updateClearButton();
-    autocomplete.classList.remove('active');
-    selectedIndex = -1;
+    const token = searchToken();
+    const value = searchInput.value;
+    const suffix = value.slice(token.end);
+    const separator = /^\s/.test(suffix) ? '' : ' ';
+    const replacement = el.textContent;
+    searchInput.value = value.slice(0, token.start) + replacement + separator + suffix;
+    const caret = token.start + replacement.length + (separator ? 1 : 0);
+    closeAutocomplete();
     searchInput.focus();
+    searchInput.setSelectionRange(caret, caret);
+    updateClearButton();
     currentQuery = searchInput.value.trim();
     loadPosts(1);
 }
 
+searchInput.addEventListener('blur', () => {
+    clearTimeout(debounceTimer);
+    closeAutocomplete();
+});
+
 document.addEventListener('click', (e) => {
     if (!e.target.closest('.search-container')) {
-        autocomplete.classList.remove('active');
-        selectedIndex = -1;
+        clearTimeout(debounceTimer);
+        closeAutocomplete();
     }
 });
 
@@ -859,8 +924,32 @@ function setScrapeRunning(running) {
 }
 
 /* ─── SSE ─────────────────────────────────────────────────────────────────────── */
+// Refresh the displayed total from the catalog so retries and filtered searches
+// cannot inflate it. Coalesce bursts of completed posts into one request.
+function scheduleCountRefresh() {
+    if (countRefreshTimer !== null) return;
+    countRefreshTimer = setTimeout(async () => {
+        countRefreshTimer = null;
+        const request = ++countRequestId;
+        const query = currentQuery;
+        try {
+            const res = await fetch('/api/count?q=' + encodeURIComponent(query));
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            if (request !== countRequestId || query !== currentQuery) return;
+            totalPosts = data.total;
+            totalPages = Math.max(1, Math.ceil(totalPosts / LIMIT));
+            statsEl.textContent = `${totalPosts.toLocaleString()} posts`;
+            renderPagination();
+        } catch (e) {
+            console.warn('Failed to refresh post count', e);
+        }
+    }, 300);
+}
+
 function connectSSE() {
     const es = new EventSource('/api/events');
+    es.onopen = scheduleCountRefresh;
 
     es.onmessage = (event) => {
         const data = JSON.parse(event.data);
@@ -873,6 +962,7 @@ function connectSSE() {
                 break;
             case 'post_done':
                 if (data.data.status === 'completed') {
+                    scheduleCountRefresh();
                     addConsoleLine(`Post #${data.data.id} completed`, 'success');
                     handleNewPost(data.data.id);
                 } else if (data.data.status === 'failed') {
@@ -886,6 +976,7 @@ function connectSSE() {
                 setScrapeRunning(true);
                 break;
             case 'complete': {
+                scheduleCountRefresh();
                 setScrapeRunning(false);
                 const s = data.data.stats;
                 const msg = `Done — ${s.completed} saved, ${s.skipped} skipped, ${s.empty} empty, ${s.failed} failed`;
@@ -942,6 +1033,7 @@ async function checkScrapeStatus() {
     try {
         const res = await fetch('/api/scrape/status');
         const data = await res.json();
+        if (data.running || isScraping) scheduleCountRefresh();
         setScrapeRunning(Boolean(data.running));
     } catch {
         // silently ignore poll errors

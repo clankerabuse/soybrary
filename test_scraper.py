@@ -348,7 +348,7 @@ class TestScrapePost(ScrapePostTestCase):
         row = self.db.conn.execute(
             "SELECT status, variant, subvariant, tags, uploader, extension"
             " FROM posts WHERE id = 100").fetchone()
-        self.assertEqual(row, ("completed", "wide", "hdr", "landscape", "bob", "png"))
+        self.assertEqual(row, ("completed", "wide", "hdr", "landscape png", "bob", "png"))
         self.assertTrue((library.IMAGES_DIR / "100.png").exists())
 
     async def test_video_is_written_to_the_video_directory(self):
@@ -368,7 +368,7 @@ class TestScrapePost(ScrapePostTestCase):
         meta = json.loads((library.METADATA_DIR / "500.json").read_text())
         self.assertEqual(meta["postNumber"], 500)
         self.assertEqual(meta["uploader"], "bob")
-        self.assertEqual(meta["tags"], ["landscape"])
+        self.assertEqual(meta["tags"], ["landscape", "png"])
         self.assertEqual(meta["variants"], ["wide"])
 
     async def test_thumbnail_is_pregenerated(self):
@@ -727,6 +727,24 @@ class TestScrapeJobEndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((library.IMAGES_DIR / f"{pid}.png").exists())
         self.assertEqual(self.db.get_post_status(self.ids[-1]), "empty")
         browser.close.assert_awaited()
+
+    async def test_stop_interrupts_browser_activation(self):
+        page = FakePage(self.posts, latest_id=self.ids[-1])
+        fake, browser = _fake_playwright(page)
+        job = scraper.ScrapeJob(start_id=1, end_id=10)
+        with patch.object(scraper, "async_playwright", fake), \
+             patch.object(scraper, "ACTIVATION_WAIT_SECONDS", 300):
+            run = asyncio.create_task(job.run())
+            while True:
+                event = await asyncio.wait_for(job.progress_queue.get(), timeout=5)
+                if "Activating" in event["data"].get("message", ""):
+                    break
+            job.cancel()
+            job.cancel()
+            await asyncio.wait_for(run, timeout=5)
+        browser.close.assert_awaited()
+        self.assertFalse(job.running)
+        self.assertIsNone(job.current_id)
 
     async def test_emits_progress_events(self):
         _, events, _ = await self._run(start_id=self.ids[0], end_id=self.ids[-1])

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import asynccontextmanager
 
 from PIL import Image
 
@@ -30,6 +31,7 @@ from library import (
     safe_extension,
     thumbnail_from_bytes,
     thumbnail_from_video,
+    with_filetype_tag,
 )
 
 logger = logging.getLogger(__name__)
@@ -38,9 +40,17 @@ BOORU_ORIGIN = "https://soybooru.com"
 FALLBACK_LATEST_ID = 245000
 # Time given to the landing page to clear Turnstile and the proof-of-work check.
 ACTIVATION_WAIT_SECONDS = 5
+VERIFICATION_TIMEOUT_SECONDS = 120
+# Playwright otherwise leaves navigator.webdriver=true, which makes Cloudflare
+# Turnstile reject every click and reload the verification widget forever.
+BROWSER_LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
 STATS_TEMPLATE = {"completed": 0, "skipped": 0, "empty": 0, "failed": 0}
 
 db = Database(DB_PATH)
+
+
+class SiteAccessError(RuntimeError):
+    """The site denied access to the scrape session."""
 
 
 # Magic Bytes Signatures
@@ -239,6 +249,65 @@ class Scraper:
         return None, result["status"]
 
 
+@asynccontextmanager
+async def open_scrape_page(playwright, notify=None):
+    """Open the site and allow a person to complete any access verification."""
+    browser = await playwright.chromium.launch(
+        headless=True, args=list(BROWSER_LAUNCH_ARGS))
+    try:
+        context = await browser.new_context()
+        page = await context.new_page()
+        response = await page.goto(f"{BOORU_ORIGIN}/booru", timeout=60000)
+        if notify:
+            await notify("status", {"message": "Activating site session..."})
+        blocked = response is not None and response.status == 403
+        if not blocked:
+            await asyncio.sleep(ACTIVATION_WAIT_SECONDS)
+            probe = await Scraper(page).get_json(f"{BOORU_ORIGIN}/api/booru/posts/1")
+            blocked = probe.get("status") == 403
+        if blocked:
+            await browser.close()
+            browser = None
+            message = ("Soybooru blocked the automated browser. Complete the "
+                       "site verification in the Chromium window to continue.")
+            if notify:
+                await notify("status", {"message": message})
+            else:
+                print(message, flush=True)
+            try:
+                browser = await playwright.chromium.launch(
+                    headless=False, args=list(BROWSER_LAUNCH_ARGS))
+            except Exception as exc:
+                raise RuntimeError("Soybooru requires browser verification, but "
+                                   "a visible Chromium window could not be opened.") from exc
+            context = await browser.new_context()
+            page = await context.new_page()
+            await page.goto(f"{BOORU_ORIGIN}/booru", timeout=60000)
+            deadline = asyncio.get_running_loop().time() + VERIFICATION_TIMEOUT_SECONDS
+            while True:
+                title = (await page.title()).lower()
+                if "just a moment" not in title and "attention required" not in title:
+                    probe = await Scraper(page).get_json(f"{BOORU_ORIGIN}/api/booru/posts/1")
+                    if probe.get("status") == 404 or (
+                        probe.get("status") == 200 and isinstance(probe.get("data"), dict)
+                    ):
+                        break
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise RuntimeError("Soybooru browser verification timed out. "
+                                       "The site still denies API access. Check the site "
+                                       "in a regular browser or contact its support.")
+                await asyncio.sleep(3)
+        if probe.get("status") not in (200, 404) or (
+            probe.get("status") == 200 and not isinstance(probe.get("data"), dict)
+        ):
+            raise RuntimeError(f"Soybooru API is unavailable (HTTP {probe.get('status')}). "
+                               "The site may still be blocking browser access.")
+        yield page
+    finally:
+        if browser is not None:
+            await browser.close()
+
+
 async def _pregenerate_thumbnail(post_id, file_data, media_path, is_video):
     """Build the gallery thumbnail now, while the bytes are already in hand."""
     if not config.get("pregenerate_thumbnails", True):
@@ -269,6 +338,9 @@ async def scrape_post(scraper, post_id):
 
         status_code = res.get("status")
         data = res.get("data")
+        if status_code == 403:
+            raise SiteAccessError("Soybooru denied API access (HTTP 403). "
+                                  "Complete site verification and start a new scrape.")
 
         if status_code == 404 or (data is not None and data.get("id") is None):
             db.save_post(post_id, "empty")
@@ -286,6 +358,8 @@ async def scrape_post(scraper, post_id):
             res = await scraper.get_json(meta_url)
             status_code = res.get("status")
             data = res.get("data")
+            if status_code == 403:
+                raise SiteAccessError("Soybooru denied API access (HTTP 403).")
 
         if status_code != 200 or data is None:
             db.save_post(post_id, "failed", error_message=f"HTTP Status {status_code}: {res.get('error')}")
@@ -306,9 +380,13 @@ async def scrape_post(scraper, post_id):
         mime_type = data.get("mimeType", "application/octet-stream")
         orig_filename = data.get("originalFileName", "")
         ext = resolve_extension(mime_type, orig_filename)
+        tags_str = with_filetype_tag(tags_str, ext)
+        general_tags = (tags_str or "").split()
 
         # Download the file
         file_data, file_status = await scraper.download_file(file_url)
+        if file_status == 403:
+            raise SiteAccessError("Soybooru denied media access (HTTP 403).")
 
         # Retry file download on rate limit / server overload
         retries = 0
@@ -319,6 +397,8 @@ async def scrape_post(scraper, post_id):
                         post_id, file_status, wait, retries, max_retries)
             await asyncio.sleep(wait)
             file_data, file_status = await scraper.download_file(file_url)
+            if file_status == 403:
+                raise SiteAccessError("Soybooru denied media access (HTTP 403).")
 
         if file_status != 200 or file_data is None:
             db.save_post(post_id, "failed", error_message=f"File download HTTP Status {file_status}")
@@ -380,6 +460,8 @@ async def scrape_post(scraper, post_id):
         await _pregenerate_thumbnail(post_id, file_data, media_path, is_video)
         return "completed"
 
+    except SiteAccessError:
+        raise
     except Exception as e:
         db.save_post(post_id, "failed", error_message=str(e))
         logger.error("Error scraping post %s: %s", post_id, e)
@@ -502,6 +584,23 @@ def scrape_delay(delay_ms):
     return max(100, delay_ms + jitter) / 1000.0
 
 
+async def wait_for_workers(queue, tasks):
+    """Stop the session if a worker exits with an error."""
+    joined = asyncio.create_task(queue.join())
+    try:
+        done, _ = await asyncio.wait([joined, *tasks], return_when=asyncio.FIRST_COMPLETED)
+        for task in tasks:
+            if task in done:
+                task.result()
+        if joined not in done:
+            raise RuntimeError("A scrape worker stopped before the queue finished.")
+    finally:
+        joined.cancel()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(joined, *tasks, return_exceptions=True)
+
+
 class ScrapeJob:
     """Manages a scrape session with progress tracking and real-time updates."""
 
@@ -515,6 +614,7 @@ class ScrapeJob:
         self.backfill = backfill
         self.running = False
         self.cancelled = False
+        self._playwright_task = None
         self.stats = dict(STATS_TEMPLATE)
         self.current_id = None
         self.total_queue = 0
@@ -587,7 +687,6 @@ class ScrapeJob:
 
     async def run(self):
         self.running = True
-        self.cancelled = False
         self.stats = dict(STATS_TEMPLATE)
         self.backfill_offer = None
 
@@ -607,17 +706,26 @@ class ScrapeJob:
                 loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             try:
-                loop.run_until_complete(self._run_playwright())
+                task = loop.create_task(self._run_playwright())
+                self.main_loop.call_soon_threadsafe(self._register_playwright_task, task)
+                loop.run_until_complete(task)
+            except asyncio.CancelledError:
+                pass
             except Exception as e:
                 error_holder[0] = e
                 logger.exception("Playwright thread exception: %s", e)
             finally:
-                loop.close()
-                done_event.set()
+                try:
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                    loop.run_until_complete(loop.shutdown_default_executor())
+                finally:
+                    loop.close()
+                    done_event.set()
 
         thread = threading.Thread(target=_run_playwright_thread, daemon=True)
         thread.start()
         await asyncio.to_thread(done_event.wait)
+        self._playwright_task = None
         # Let events the scrape thread handed over land before the summary.
         await asyncio.sleep(0)
 
@@ -648,15 +756,7 @@ class ScrapeJob:
 
     async def _run_playwright(self):
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context()
-            page = await context.new_page()
-
-            try:
-                await self._emit("status", {"message": "Activating Turnstile & PoW..."})
-                await page.goto(f"{BOORU_ORIGIN}/booru", timeout=60000)
-                await asyncio.sleep(ACTIVATION_WAIT_SECONDS)
-
+            async with open_scrape_page(p, self._emit) as page:
                 scraper = Scraper(page)
 
                 if self.start_id is None:
@@ -692,20 +792,26 @@ class ScrapeJob:
                     for _ in range(config["concurrency"])
                 ]
 
-                try:
-                    await queue.join()
-                finally:
-                    for t in tasks:
-                        t.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                await wait_for_workers(queue, tasks)
 
                 await self._set_backfill_offer()
-            finally:
-                await browser.close()
+
+    def _register_playwright_task(self, task):
+        self._playwright_task = task
+        if self.cancelled:
+            self._interrupt_playwright()
+
+    def _interrupt_playwright(self):
+        task = self._playwright_task
+        if task is not None and not task.done():
+            task.get_loop().call_soon_threadsafe(task.cancel)
 
     def cancel(self):
+        if self.cancelled:
+            return
         self.cancelled = True
         self.message = "Cancelling..."
+        self._interrupt_playwright()
 
     def get_status(self):
         return {
@@ -772,7 +878,7 @@ async def _run_queue(queue, scraper, stats, delay_ms, end_id, backfill=False):
     ]
     interrupted = False
     try:
-        await queue.join()
+        await wait_for_workers(queue, tasks)
     except (KeyboardInterrupt, asyncio.CancelledError):
         interrupted = True
         print("\nShutdown requested by user. Terminating workers...")
@@ -803,61 +909,50 @@ async def main():
 
     print("Launching headless Playwright context...")
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-        # Use standard, unmodified context to prevent fingerprint detection
-        context = await browser.new_context()
-        page = await context.new_page()
+        async with open_scrape_page(p) as page:
+            scraper = Scraper(page)
 
-        print(f"Navigating to {BOORU_ORIGIN}/booru (Turnstile & PoW activation)...")
-        await page.goto(f"{BOORU_ORIGIN}/booru", timeout=60000)
-        # Wait for page scripts to load and verify
-        await asyncio.sleep(ACTIVATION_WAIT_SECONDS)
+            if end_id is None:
+                end_id = await detect_latest_id(page)
+                if end_id:
+                    print(f"Latest post ID auto-detected: {end_id}")
+                else:
+                    end_id = FALLBACK_LATEST_ID
+                    print(f"Failed to auto-detect latest post, defaulting stop to {end_id}")
 
-        scraper = Scraper(page)
+            print(f"Scrape range: {start_id} to {end_id}")
 
-        if end_id is None:
-            end_id = await detect_latest_id(page)
-            if end_id:
-                print(f"Latest post ID auto-detected: {end_id}")
-            else:
-                end_id = FALLBACK_LATEST_ID
-                print(f"Failed to auto-detect latest post, defaulting stop to {end_id}")
+            pending = pending_ids(start_id, end_id, args.limit)
+            print(f"Queue size populated: {len(pending)} posts to process")
+            is_backfill = False
+            if not pending:
+                print("No new posts to scrape.")
+                pending = _prompt_backfill(start_id, end_id) or []
+                if pending:
+                    start_id = 1
+                    is_backfill = True
 
-        print(f"Scrape range: {start_id} to {end_id}")
+            if not pending:
+                db.close()
+                return
 
-        pending = pending_ids(start_id, end_id, args.limit)
-        print(f"Queue size populated: {len(pending)} posts to process")
-        is_backfill = False
-        if not pending:
-            print("No new posts to scrape.")
-            pending = _prompt_backfill(start_id, end_id) or []
-            if pending:
-                start_id = 1
-                is_backfill = True
+            queue = asyncio.Queue()
+            for pid in pending:
+                queue.put_nowait(pid)
 
-        if not pending:
-            await browser.close()
+            delay_ms = config["delay_ms"]
+            finished = await _run_queue(
+                queue, scraper, stats, delay_ms, end_id, backfill=is_backfill)
+
+            if finished and start_id > 1:
+                backfill = _prompt_backfill(start_id, end_id)
+                if backfill:
+                    for pid in backfill:
+                        queue.put_nowait(pid)
+                    await _run_queue(
+                        queue, scraper, stats, delay_ms, end_id, backfill=True)
+
             db.close()
-            return
-
-        queue = asyncio.Queue()
-        for pid in pending:
-            queue.put_nowait(pid)
-
-        delay_ms = config["delay_ms"]
-        finished = await _run_queue(
-            queue, scraper, stats, delay_ms, end_id, backfill=is_backfill)
-
-        if finished and start_id > 1:
-            backfill = _prompt_backfill(start_id, end_id)
-            if backfill:
-                for pid in backfill:
-                    queue.put_nowait(pid)
-                await _run_queue(
-                    queue, scraper, stats, delay_ms, end_id, backfill=True)
-
-        await browser.close()
-        db.close()
 
     print("\nScraper session ended.")
     print(f"Stats - Completed: {stats['completed']}, Empty/404: {stats['empty']}, "

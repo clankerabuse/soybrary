@@ -100,8 +100,6 @@ class TestQueryResults(SearchTestCase):
     def test_id_term_matches_post_id(self):
         self.assertEqual(self.ids("3"), {3})
 
-    def test_tag_prefix_matches(self):
-        self.assertEqual(self.ids("gape"), {1, 2})
 
     def test_underscored_tag(self):
         self.assertEqual(self.ids("big_boy"), {4})
@@ -127,54 +125,63 @@ class TestQueryResults(SearchTestCase):
         for q in ("gapejak", "3", "anon", "cob", "apejak", "big"):
             self.assertLessEqual(self.ids(q), self.ids(q, use_like=True), q)
 
-    def test_fts_matches_are_a_subset_of_substring_matches(self):
-        # "apejak" is mid-token: the index can't find it, the scan can.
+
+
+class TestExactSearch(SearchTestCase):
+    def test_exact_tags_and_types(self):
+        self.db.save_post(6, "completed", tags="video", extension="mp4", uploader="Alice Smith")
+        self.db.save_post(7, "completed", tags="video_games", extension="webm", uploader="alice")
+        self.assertEqual(self.ids("video"), {6})
+        self.assertEqual(self.ids("video_games"), {7})
+        self.assertEqual(self.ids("mp4"), {6})
+        self.assertEqual(self.ids("webm"), {7})
+        self.assertEqual(self.ids("gape"), set())
         self.assertEqual(self.ids("apejak"), set())
-        self.assertEqual(self.ids("apejak", use_like=True), {1, 2})
+        self.assertEqual(self.ids("tag:video"), {6})
 
+    def test_id_and_uploader(self):
+        self.db.save_post(6, "completed", tags="123", uploader="Alice Smith")
+        self.assertEqual(self.ids("6"), {6})
+        self.assertEqual(self.ids("id:6"), {6})
+        self.assertEqual(self.ids('uploader:"alice smith"'), {6})
+        self.assertEqual(self.ids('"alice smith"'), {6})
+        self.assertEqual(self.ids("uploader:anon1"), {1, 4})
+        self.assertEqual(self.ids("id:" + "9" * 40), set())
 
-class TestQueryPlanning(SearchTestCase):
-    def test_uses_index_for_ordinary_terms(self):
-        self.assertTrue(search.build_query("gapejak", self.conn).used_fts)
+    def test_update_replaces_terms(self):
+        self.db.save_post(1, "completed", tags="fresh", extension="mp4")
+        self.assertEqual(self.ids("gapejak"), {2})
+        self.assertEqual(self.ids("mp4"), {1})
+        self.db.save_post(1, "failed")
+        self.assertEqual(self.ids("mp4"), set())
 
-    def test_index_scan_is_the_outer_loop(self):
-        # If posts ends up on the outside the match is re-run per row, which
-        # costs seconds instead of milliseconds on a real library.
+    def test_index_is_used_for_values(self):
         plan = search.build_query("gapejak", self.conn)
-        steps = [r[-1] for r in self.conn.execute(
-            "EXPLAIN QUERY PLAN " + plan.select_sql, plan.params)]
-        self.assertTrue(steps[0].startswith("SCAN f VIRTUAL TABLE"), steps)
-        self.assertTrue(any("PRIMARY KEY" in s for s in steps[1:]), steps)
+        steps = [r[-1] for r in self.conn.execute("EXPLAIN QUERY PLAN " + plan.select_sql, plan.params)]
+        self.assertTrue(any("SEARCH post_terms USING PRIMARY KEY" in step for step in steps), steps)
 
-    def test_count_also_drives_from_the_index(self):
-        plan = search.build_query("gapejak", self.conn)
-        steps = [r[-1] for r in self.conn.execute(
-            "EXPLAIN QUERY PLAN " + plan.count_sql, plan.params)]
-        self.assertTrue(steps[0].startswith("SCAN f VIRTUAL TABLE"), steps)
-
-    def test_untokenisable_query_falls_back_to_scan(self):
-        self.assertFalse(search.build_query("!!!", self.conn).used_fts)
-        self.assertEqual(self.ids("!!!"), set())
-
-    def test_oversized_numeric_terms_do_not_raise(self):
-        q = "9" * 40
-        for plan in (search.build_query(q, self.conn), search.build_like_query(q)):
-            self.assertEqual(self.conn.execute(plan.count_sql, plan.params).fetchone()[0], 0)
-            self.assertEqual(self.conn.execute(plan.select_sql, plan.params).fetchall(), [])
-
-    def test_oversized_numeric_term_still_matches_tag_text(self):
-        long_number = "9" * 40
-        self.db.save_post(6, "completed", tags=f"{long_number} digits")
-        self.assertEqual(self.ids(long_number, use_like=True), {6})
-        self.assertIn(6, self.ids(long_number))
-
-    def test_quotes_do_not_break_the_query(self):
-        for q in ('quote"inside', '""', 'a"b"c', "NEAR(", "*", "^", "tag*"):
+    def test_special_inputs_are_safe(self):
+        for q in ("9" * 40, "²", 'quote"inside', "!!!", "*", "tag*"):
             self.assertIsInstance(self.ids(q), set)
 
-    def test_plain_query_needs_no_join(self):
-        plan = search.build_query("", self.conn)
-        self.assertNotIn("posts_fts", plan.select_sql)
+    def test_existing_library_is_backfilled(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "legacy.db")
+            db = library.Database(path)
+            db.save_post(12, "completed", tags="video_games", extension="mp4", uploader="Alice")
+            db.conn.execute("UPDATE posts SET tags='video_games' WHERE id=12")
+            db.conn.execute("DELETE FROM library_meta WHERE key='terms_version'")
+            db.conn.execute("DELETE FROM post_terms")
+            db.conn.commit()
+            db.close()
+            db = library.Database(path)
+            try:
+                plan = search.build_query("mp4 uploader:alice", db.conn)
+                self.assertEqual([r[0] for r in db.conn.execute(plan.select_sql, plan.params)], [12])
+                self.assertEqual(db.conn.execute("SELECT tags FROM posts WHERE id=12").fetchone()[0],
+                                 "video_games mp4")
+            finally:
+                db.close()
 
 
 class TestCountCache(unittest.TestCase):
@@ -199,14 +206,6 @@ class TestCountCache(unittest.TestCase):
             search.store_count(f"fts:{i}", i)
         self.assertLessEqual(len(search._count_cache), search.COUNT_CACHE_LIMIT)
 
-    def test_keys_differ_per_strategy(self):
-        conn = library.Database(":memory:")
-        try:
-            fts = search.build_query("gapejak", conn.conn)
-            like = search.build_like_query("gapejak")
-            self.assertNotEqual(fts.cache_key, like.cache_key)
-        finally:
-            conn.close()
 
 
 class TestTagIndex(unittest.TestCase):

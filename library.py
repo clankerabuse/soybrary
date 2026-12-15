@@ -110,6 +110,27 @@ def is_video_extension(extension: Optional[str], mime_type: Optional[str] = None
     return bool(mime_type) and mime_type.startswith("video/")
 
 
+def with_filetype_tag(tags: Optional[str], extension: Optional[str]) -> Optional[str]:
+    """Add the local file extension as a searchable tag, once."""
+    words = (tags or "").split()
+    ext = safe_extension(extension)
+    if ext and ext not in {word.casefold() for word in words}:
+        words.append(ext)
+    return " ".join(words) or None
+
+
+def _post_terms(tags, variant, subvariant, uploader):
+    """Produce complete, case-insensitive search values."""
+    for kind, values in (
+        ("tag", (tags or "").split()),
+        ("variant", (variant or "").split(",")),
+        ("subvariant", (subvariant or "").split(",")),
+        ("uploader", [uploader or ""]),
+    ):
+        for value in {v.strip().casefold() for v in values if v.strip()}:
+            yield kind, value
+
+
 # ── Database ──────────────────────────────────────────────────────────────────
 SCHEMA_VERSION = 2
 
@@ -217,12 +238,51 @@ class Database:
         with self._lock:
             self.conn.executescript(_SCHEMA)
             self._setup_fts()
+            self._setup_search_terms()
             self.conn.execute(
                 "INSERT INTO library_meta(key, value) VALUES('schema_version', ?)"
                 " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (str(SCHEMA_VERSION),),
             )
             self.conn.commit()
+
+    def _setup_search_terms(self):
+        """Build the exact-value index and backfill filetype tags once."""
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS post_terms (
+                value TEXT NOT NULL, post_id INTEGER NOT NULL, kind TEXT NOT NULL,
+                PRIMARY KEY (value, post_id, kind)
+            ) WITHOUT ROWID
+        """)
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_post_terms_post ON post_terms(post_id)")
+        version = self.conn.execute(
+            "SELECT value FROM library_meta WHERE key = 'terms_version'"
+        ).fetchone()
+        if version and version[0] == "1":
+            return
+        columns = {r[1] for r in self.conn.execute("PRAGMA table_info(posts)")}
+        ext_column = "extension" if "extension" in columns else "NULL"
+        self.conn.execute("DELETE FROM post_terms")
+        rows = self.conn.execute(
+            f"SELECT id, tags, variant, subvariant, uploader, {ext_column} FROM posts"
+        )
+        for pid, tags, variant, subvariant, uploader, ext in rows:
+            tagged = with_filetype_tag(tags, ext)
+            if tagged != tags:
+                self.conn.execute("UPDATE posts SET tags = ? WHERE id = ?", (tagged, pid))
+            self._replace_terms(pid, tagged, variant, subvariant, uploader)
+        self.conn.execute(
+            "INSERT INTO library_meta(key,value) VALUES('terms_version','1')"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+
+    def _replace_terms(self, post_id, tags, variant, subvariant, uploader):
+        self.conn.execute("DELETE FROM post_terms WHERE post_id = ?", (post_id,))
+        self.conn.executemany(
+            "INSERT INTO post_terms(value, post_id, kind) VALUES (?, ?, ?)",
+            ((value, post_id, kind) for kind, value in
+             _post_terms(tags, variant, subvariant, uploader)),
+        )
 
     def _setup_fts(self):
         """Create the search index, rebuilding it once for pre-existing libraries."""
@@ -283,6 +343,8 @@ class Database:
         import datetime
 
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if status == "completed":
+            tags = with_filetype_tag(tags, extension)
         with self._lock:
             self.conn.execute("""
                 INSERT INTO posts (
@@ -312,6 +374,7 @@ class Database:
                 width, height, file_size, image_hash, mime_type, extension,
                 uploader, original_filename, now, error_message
             ))
+            self._replace_terms(post_id, tags, variant, subvariant, uploader)
             self.conn.commit()
 
     def close(self):

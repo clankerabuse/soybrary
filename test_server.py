@@ -1,4 +1,5 @@
 import io
+import logging
 import os
 import tempfile
 import unittest
@@ -11,6 +12,21 @@ from PIL import Image  # noqa: E402
 import library  # noqa: E402
 import search  # noqa: E402
 import server  # noqa: E402
+
+
+class TestAccessLogFilter(unittest.TestCase):
+    def test_only_local_failed_model_probes_are_quiet(self):
+        access_filter = server.IgnoreLocalModelProbe()
+        def allowed(client, method, path, status):
+            record = logging.LogRecord("uvicorn.access", logging.INFO, "", 0,
+                                       '%s - "%s %s HTTP/%s" %d',
+                                       (client, method, path, "1.1", status), None)
+            return access_filter.filter(record)
+
+        self.assertFalse(allowed("127.0.0.1:65179", "GET", "/v1/models", 404))
+        self.assertTrue(allowed("127.0.0.1:65179", "GET", "/api/missing", 404))
+        self.assertTrue(allowed("192.0.2.1:1234", "GET", "/v1/models", 404))
+        self.assertTrue(allowed("127.0.0.1:65179", "GET", "/v1/models", 200))
 
 POSTS = [
     # id, tags, variant, subvariant, uploader, ext, mime
@@ -56,6 +72,12 @@ class ServerTestCase(unittest.TestCase):
 
 
 class TestCatalog(ServerTestCase):
+    def test_count_endpoint_matches_catalog(self):
+        for query in ("", "gapejak", "id:9001", "uploader:anon1", "missing"):
+            response = self.client.get("/api/count", params={"q": query})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["total"], self.posts(q=query)["total"])
+
     def test_lists_completed_posts_newest_first(self):
         data = self.posts()
         ids = [p["id"] for p in data["posts"]]
@@ -74,9 +96,8 @@ class TestCatalog(ServerTestCase):
     def test_search_by_id(self):
         self.assertEqual([p["id"] for p in self.posts(q="9002")["posts"]], [9002])
 
-    def test_substring_search_still_works(self):
-        # Falls back to a scan because the index only matches token prefixes.
-        self.assertEqual([p["id"] for p in self.posts(q="apejak")["posts"]], [9001])
+    def test_partial_tags_do_not_match(self):
+        self.assertEqual([p["id"] for p in self.posts(q="apejak")["posts"]], [])
 
     def test_unmatched_search_is_empty(self):
         data = self.posts(q="definitelynothing")

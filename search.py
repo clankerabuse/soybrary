@@ -1,5 +1,4 @@
-"""Catalog search: full-text query building, result counting and tag suggestions."""
-
+"""Exact catalog search and tag suggestions."""
 import bisect
 import logging
 import re
@@ -11,116 +10,36 @@ from typing import Optional
 import library
 
 logger = logging.getLogger(__name__)
-
-SEARCH_COLUMNS = ("tags", "variant", "subvariant", "uploader")
 POST_FIELDS = ("id", "width", "height", "extension", "mime_type", "tags", "variant",
                "subvariant", "uploader", "date_uploaded")
-_HAS_ALNUM = re.compile(r"[0-9A-Za-z]")
-
-# Post ids are SQLite INTEGERs, so anything outside this range cannot be one.
 MAX_POST_ID = 2 ** 63 - 1
-
-# The full-text index is joined with CROSS JOIN on purpose: it pins the index as
-# the outer loop. Left to its own devices SQLite sometimes scans posts instead
-# and re-runs the match for every row, which turns a 2ms query into a 20s one.
-_FTS_FROM = "posts_fts f CROSS JOIN posts p ON p.id = f.rowid"
-_PLAIN_FROM = "posts p"
-
-
-def _fts_prefix(term: str) -> str:
-    """Quote a user term as an FTS5 prefix phrase."""
-    return '"%s"*' % term.replace('"', '""')
-
-
-def _fts_supported(conn: sqlite3.Connection) -> bool:
-    try:
-        return conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='posts_fts'"
-        ).fetchone() is not None
-    except sqlite3.Error:
-        return False
+_QUALIFIERS = {"id", "tag", "variant", "subvariant", "uploader"}
 
 
 def _is_post_id(term: str) -> bool:
-    """True when the digit run actually fits in a post id column.
-
-    str.isdigit() is true for characters int() rejects (superscripts) and says
-    nothing about magnitude, so a huge or odd digit run has to be searched as
-    text: binding it as an id raises out of sqlite3 and 500s the catalog.
-    """
-    if not term.isdigit():
+    if not term.isascii() or not term.isdecimal() or len(term) > 19:
         return False
-    try:
-        value = int(term)
-    except ValueError:
-        return False
-    return 0 <= value <= MAX_POST_ID
+    return int(term) <= MAX_POST_ID
 
 
 def parse_terms(q: str) -> list[tuple[str, str]]:
-    """Split a query into (kind, value) pairs: variant, subvariant, id or general."""
+    """Split on whitespace, allowing quoted values such as uploader:"name here"."""
     terms = []
-    for term in (q or "").strip().split():
-        if term.startswith("variant:") and len(term) > 8:
-            terms.append(("variant", term[8:]))
-        elif term.startswith("subvariant:") and len(term) > 11:
-            terms.append(("subvariant", term[11:]))
-        elif _is_post_id(term):
-            terms.append(("id", term))
+    for token in re.findall(r'(?:[^\s"]+|"[^"]*(?:"|$))+', q or ""):
+        key, sep, value = token.partition(":")
+        if sep and key.lower() in _QUALIFIERS and value:
+            kind = key.lower()
         else:
-            terms.append(("general", term))
+            kind, value = ("id" if _is_post_id(token) else "general"), token
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        if value:
+            terms.append((kind, value))
     return terms
-
-
-def _like_conditions(terms) -> tuple[list[str], list]:
-    """Substring matching. Correct for any input but scans the whole table."""
-    conditions, params = [], []
-    for kind, value in terms:
-        like = f"%{value}%"
-        if kind in ("variant", "subvariant"):
-            conditions.append(f"(p.{kind} LIKE ?)")
-            params.append(like)
-        elif kind == "id":
-            conditions.append("(p.id = ? OR " + " OR ".join(
-                f"p.{col} LIKE ?" for col in SEARCH_COLUMNS) + ")")
-            params.extend([int(value), like, like, like, like])
-        else:
-            conditions.append("(" + " OR ".join(
-                f"p.{col} LIKE ?" for col in SEARCH_COLUMNS) + ")")
-            params.extend([like, like, like, like])
-    return conditions, params
-
-
-def _fts_match_all(value: str) -> str:
-    return "{%s} : %s" % (" ".join(SEARCH_COLUMNS), _fts_prefix(value))
-
-
-def _fts_conditions(terms) -> Optional[tuple[str, list[str], list]]:
-    """Index-backed prefix matching.
-
-    Returns (match_expression, extra_conditions, extra_params), or None when a
-    term holds nothing the tokeniser can index.
-    """
-    match_parts, conditions, params = [], [], []
-    for kind, value in terms:
-        if not _HAS_ALNUM.search(value):
-            return None
-        if kind in ("variant", "subvariant"):
-            match_parts.append(f"{kind} : {_fts_prefix(value)}")
-        elif kind == "id":
-            # An id term also matches posts whose tags contain those digits.
-            conditions.append(
-                "(p.id = ? OR p.id IN (SELECT rowid FROM posts_fts WHERE posts_fts MATCH ?))")
-            params.extend([int(value), _fts_match_all(value)])
-        else:
-            match_parts.append(_fts_match_all(value))
-
-    return " AND ".join(match_parts), conditions, params
 
 
 @dataclass
 class CatalogQuery:
-    """A prepared catalog listing: the page query, its COUNT and their params."""
     select_sql: str
     count_sql: str
     params: list
@@ -128,48 +47,34 @@ class CatalogQuery:
     cache_key: str
 
 
-def _assemble(from_sql: str, conditions: list[str], params: list, order_by: str,
-              used_fts: bool, cache_key: str) -> CatalogQuery:
-    fields = ", ".join(f"p.{c}" for c in POST_FIELDS)
+def build_query(q: str, conn: sqlite3.Connection) -> CatalogQuery:
+    """Each term matches a complete indexed value. Terms are combined with AND."""
+    conditions, params = ["p.status = 'completed'"], []
+    for kind, value in parse_terms(q):
+        if kind == "id":
+            if _is_post_id(value):
+                conditions.append("p.id = ?")
+                params.append(int(value))
+            else:
+                conditions.append("0")
+        else:
+            conditions.append("p.id IN (SELECT post_id FROM post_terms WHERE value = ?" +
+                              (" AND kind = ?" if kind != "general" else "") + ")")
+            params.append(value.casefold())
+            if kind != "general":
+                params.append(kind)
+    fields = ", ".join("p." + field for field in POST_FIELDS)
     where = " AND ".join(conditions)
     return CatalogQuery(
-        select_sql=f"SELECT {fields} FROM {from_sql} WHERE {where} ORDER BY {order_by}",
-        count_sql=f"SELECT COUNT(*) FROM {from_sql} WHERE {where}",
-        params=params,
-        used_fts=used_fts,
-        cache_key=cache_key,
+        f"SELECT {fields} FROM posts p WHERE {where} ORDER BY p.id DESC",
+        f"SELECT COUNT(*) FROM posts p WHERE {where}",
+        params, False, "exact:" + (q or "").strip(),
     )
 
 
 def build_like_query(q: str) -> CatalogQuery:
-    conditions, params = _like_conditions(parse_terms(q))
-    return _assemble(_PLAIN_FROM, ["p.status = 'completed'"] + conditions, params,
-                     "p.id DESC", False, f"like:{q}")
-
-
-def build_query(q: str, conn: sqlite3.Connection) -> CatalogQuery:
-    """Plan a catalog query, preferring the full-text index when it applies."""
-    query = (q or "").strip()
-    terms = parse_terms(query)
-    if not terms:
-        return _assemble(_PLAIN_FROM, ["p.status = 'completed'"], [], "p.id DESC",
-                         False, "all:")
-
-    if _fts_supported(conn):
-        fts = _fts_conditions(terms)
-        if fts is not None:
-            match_expr, conditions, params = fts
-            if match_expr:
-                # Ordering by the index rowid lets FTS stream matches newest
-                # first and stop at LIMIT instead of sorting every match.
-                return _assemble(
-                    _FTS_FROM,
-                    ["f.posts_fts MATCH ?", "p.status = 'completed'"] + conditions,
-                    [match_expr] + params, "f.rowid DESC", True, f"fts:{query}")
-            return _assemble(_PLAIN_FROM, ["p.status = 'completed'"] + conditions,
-                             params, "p.id DESC", True, f"fts:{query}")
-
-    return build_like_query(query)
+    """Compatibility entry point with the same exact matching semantics."""
+    return build_query(q, None)
 
 
 # ── Result counts ─────────────────────────────────────────────────────────────
@@ -231,6 +136,12 @@ class TagIndex:
                     # "variant:" autocompletes only within that category.
                     counts[f"{column}:{t}"] = counts.get(f"{column}:{t}", 0) + 1
                     counts[t] = counts.get(t, 0) + 1
+        for (name,) in conn.execute(
+                "SELECT uploader FROM posts WHERE status = 'completed' AND uploader IS NOT NULL"):
+            name = name.strip().lower()
+            if name:
+                value = f'uploader:"{name}"' if any(c.isspace() for c in name) else f"uploader:{name}"
+                counts[value] = counts.get(value, 0) + 1
         return counts
 
     def build(self, db_path=None):

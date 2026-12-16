@@ -812,7 +812,7 @@ scrapeBtn.addEventListener('click', async () => {
     await startScrape();
 });
 
-async function startScrape({ startId = null, endId = null, backfill = false } = {}) {
+async function startScrape({ startId = null, endId = null, backfill = false, limit = null } = {}) {
     scrapeBtn.disabled = true;
     scrapeBtnIconPlay.classList.add('hidden');
     scrapeBtnIconStop.classList.remove('hidden');
@@ -822,6 +822,7 @@ async function startScrape({ startId = null, endId = null, backfill = false } = 
     if (startId != null) params.set('start_id', String(startId));
     if (endId != null) params.set('end_id', String(endId));
     if (backfill) params.set('backfill', 'true');
+    if (limit != null) params.set('limit', String(limit));
     const qs = params.toString();
     const url = qs ? `/api/scrape/start?${qs}` : '/api/scrape/start';
 
@@ -951,7 +952,7 @@ function connectSSE() {
     const es = new EventSource('/api/events');
     es.onopen = scheduleCountRefresh;
 
-    es.onmessage = (event) => {
+    es.onmessage = async (event) => {
         const data = JSON.parse(event.data);
         switch (data.type) {
             case 'post_start':
@@ -981,7 +982,26 @@ function connectSSE() {
                 const s = data.data.stats;
                 const msg = `Done — ${s.completed} saved, ${s.skipped} skipped, ${s.empty} empty, ${s.failed} failed`;
                 addConsoleLine(msg, 'success');
-                showToast(msg, 'success', 6000);
+                if (data.data.failure_limit_reached) {
+                    const range = data.data.range || {};
+                    const failureLimit = data.data.failure_limit || 30;
+                    const shouldContinue = window.confirm(
+                        `Scraping stopped after ${failureLimit} consecutive failed or empty posts. Check that Soybooru is responding, then continue scraping the remaining posts?`
+                    );
+                    if (shouldContinue) {
+                        addConsoleLine('Continuing scrape after failure pause…', 'system');
+                        await startScrape({
+                            startId: range.start,
+                            endId: range.end,
+                            backfill: Boolean(range.backfill),
+                            limit: range.limit,
+                        });
+                    } else {
+                        showToast('Scrape paused after repeated failures', 'warning', 6000);
+                    }
+                } else {
+                    showToast(msg, 'success', 6000);
+                }
                 if (data.data.backfill && data.data.backfill.missing > 0) {
                     showBackfillPrompt(data.data.backfill);
                 }

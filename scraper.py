@@ -45,12 +45,32 @@ VERIFICATION_TIMEOUT_SECONDS = 120
 # Turnstile reject every click and reload the verification widget forever.
 BROWSER_LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
 STATS_TEMPLATE = {"completed": 0, "skipped": 0, "empty": 0, "failed": 0}
+MAX_CONSECUTIVE_FAILURES = 30
 
 db = Database(DB_PATH)
 
 
 class SiteAccessError(RuntimeError):
     """The site denied access to the scrape session."""
+
+
+class FailureGuard:
+    """Stop a scrape after a run of failed posts, which often signals an outage."""
+
+    def __init__(self, limit=MAX_CONSECUTIVE_FAILURES):
+        self.limit = limit
+        self.streak = 0
+        self.reached = False
+
+    def record(self, result):
+        was_reached = self.reached
+        if result in ("failed", "empty"):
+            self.streak += 1
+            if self.streak >= self.limit:
+                self.reached = True
+        else:
+            self.streak = 0
+        return self.reached and not was_reached
 
 
 # Magic Bytes Signatures
@@ -584,15 +604,20 @@ def scrape_delay(delay_ms):
     return max(100, delay_ms + jitter) / 1000.0
 
 
-async def wait_for_workers(queue, tasks):
-    """Stop the session if a worker exits with an error."""
+async def wait_for_workers(queue, tasks, stop_condition=None):
+    """Wait for queued work and surface unexpected worker exits."""
     joined = asyncio.create_task(queue.join())
     try:
-        done, _ = await asyncio.wait([joined, *tasks], return_when=asyncio.FIRST_COMPLETED)
-        for task in tasks:
-            if task in done:
-                task.result()
-        if joined not in done:
+        while not joined.done():
+            waiting = [joined, *(task for task in tasks if not task.done())]
+            done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            for task in tasks:
+                if task in done:
+                    task.result()
+            if joined in done or joined.done():
+                break
+            if stop_condition and stop_condition():
+                continue
             raise RuntimeError("A scrape worker stopped before the queue finished.")
     finally:
         joined.cancel()
@@ -620,6 +645,7 @@ class ScrapeJob:
         self.total_queue = 0
         self.message = "Initializing..."
         self.backfill_offer = None
+        self.failure_guard = FailureGuard()
 
     async def _emit(self, event_type, data=None):
         event = {"type": event_type, "data": data or {}}
@@ -644,7 +670,7 @@ class ScrapeJob:
 
     async def _worker(self, queue, scraper, delay_ms):
         while True:
-            if self.cancelled:
+            if self.cancelled or self.failure_guard.reached:
                 # Drain remaining items without processing
                 while not queue.empty():
                     try:
@@ -666,6 +692,17 @@ class ScrapeJob:
                 if self.backfill and res == "failed":
                     await asyncio.to_thread(mark_backfill_exhausted, post_id)
                 self.stats[res] = self.stats.get(res, 0) + 1
+                if self.failure_guard.record(res):
+                    logger.warning(
+                        "Stopping scrape after %s consecutive failed or empty posts",
+                        self.failure_guard.streak,
+                    )
+                    await self._emit("status", {
+                        "message": (
+                            f"Stopped after {self.failure_guard.streak} consecutive failed or empty posts. "
+                            "Check the site connection before continuing."
+                        )
+                    })
                 total_done = sum(self.stats.values())
 
                 if res in ("completed", "empty", "failed"):
@@ -689,6 +726,7 @@ class ScrapeJob:
         self.running = True
         self.stats = dict(STATS_TEMPLATE)
         self.backfill_offer = None
+        self.failure_guard = FailureGuard()
 
         logger.info("ScrapeJob starting: range %s to %s (backfill=%s)",
                     self.start_id, self.end_id, self.backfill)
@@ -734,13 +772,22 @@ class ScrapeJob:
 
         self.running = False
         payload = {"stats": dict(self.stats)}
+        if self.failure_guard.reached:
+            payload["failure_limit_reached"] = True
+            payload["failure_limit"] = self.failure_guard.limit
+            payload["range"] = {
+                "start": self.start_id,
+                "end": self.end_id,
+                "backfill": self.backfill,
+                "limit": self.limit,
+            }
         if self.backfill_offer:
             payload["backfill"] = self.backfill_offer
         await self._emit("complete", payload)
         logger.info("Scrape session ended. Stats: %s", self.stats)
 
     async def _set_backfill_offer(self):
-        if self.cancelled:
+        if self.cancelled or self.failure_guard.reached:
             self.backfill_offer = None
             return
         self.backfill_offer = await asyncio.to_thread(
@@ -792,7 +839,10 @@ class ScrapeJob:
                     for _ in range(config["concurrency"])
                 ]
 
-                await wait_for_workers(queue, tasks)
+                await wait_for_workers(
+                    queue, tasks,
+                    stop_condition=lambda: self.cancelled or self.failure_guard.reached,
+                )
 
                 await self._set_backfill_offer()
 
@@ -826,14 +876,27 @@ class ScrapeJob:
 
 
 # CLI entry point
-async def worker(queue, scraper, stats, delay_ms, end_id=None, backfill=False):
+async def worker(queue, scraper, stats, delay_ms, end_id=None, backfill=False, failure_guard=None):
+    failure_guard = failure_guard or FailureGuard()
     while True:
+        if failure_guard.reached:
+            while not queue.empty():
+                try:
+                    queue.get_nowait()
+                    queue.task_done()
+                except asyncio.QueueEmpty:
+                    break
+            return
         post_id = await queue.get()
         try:
             res = await scrape_post(scraper, post_id)
             if backfill and res == "failed":
                 await asyncio.to_thread(mark_backfill_exhausted, post_id)
             stats[res] = stats.get(res, 0) + 1
+            if failure_guard.record(res):
+                print(
+                    f"Stopped after {failure_guard.streak} consecutive failed or empty posts."
+                )
             total_done = sum(stats.values())
 
             if res in ("completed", "empty", "failed"):
@@ -869,16 +932,18 @@ def _prompt_backfill(start_id, end_id):
     return pending
 
 
-async def _run_queue(queue, scraper, stats, delay_ms, end_id, backfill=False):
+async def _run_queue(queue, scraper, stats, delay_ms, end_id, backfill=False, failure_guard=None):
     concurrency = config["concurrency"]
+    failure_guard = failure_guard or FailureGuard()
     print(f"Starting scraper with {concurrency} workers (delay: {delay_ms}ms)...")
     tasks = [
-        asyncio.create_task(worker(queue, scraper, stats, delay_ms, end_id, backfill=backfill))
+        asyncio.create_task(worker(queue, scraper, stats, delay_ms, end_id,
+                                   backfill=backfill, failure_guard=failure_guard))
         for _ in range(concurrency)
     ]
     interrupted = False
     try:
-        await wait_for_workers(queue, tasks)
+        await wait_for_workers(queue, tasks, stop_condition=lambda: failure_guard.reached)
     except (KeyboardInterrupt, asyncio.CancelledError):
         interrupted = True
         print("\nShutdown requested by user. Terminating workers...")
@@ -886,7 +951,7 @@ async def _run_queue(queue, scraper, stats, delay_ms, end_id, backfill=False):
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-    return not interrupted
+    return not interrupted and not failure_guard.reached
 
 
 async def main():
@@ -941,8 +1006,32 @@ async def main():
                 queue.put_nowait(pid)
 
             delay_ms = config["delay_ms"]
+            failure_guard = FailureGuard()
             finished = await _run_queue(
-                queue, scraper, stats, delay_ms, end_id, backfill=is_backfill)
+                queue, scraper, stats, delay_ms, end_id, backfill=is_backfill,
+                failure_guard=failure_guard)
+
+            while failure_guard.reached:
+                try:
+                    answer = input(
+                        f"Scraping stopped after {failure_guard.limit} consecutive failed or empty posts. "
+                        "Check the site connection, then continue? [y/N] "
+                    ).strip().lower()
+                except EOFError:
+                    answer = ""
+                if answer not in ("y", "yes"):
+                    break
+                pending = pending_ids(start_id, end_id, args.limit)
+                if not pending:
+                    break
+                print(f"Continuing with {len(pending)} pending posts.")
+                queue = asyncio.Queue()
+                for pid in pending:
+                    queue.put_nowait(pid)
+                failure_guard = FailureGuard()
+                finished = await _run_queue(
+                    queue, scraper, stats, delay_ms, end_id, backfill=is_backfill,
+                    failure_guard=failure_guard)
 
             if finished and start_id > 1:
                 backfill = _prompt_backfill(start_id, end_id)

@@ -55,6 +55,9 @@ window. Complete the site's verification there and leave the window open while
 the scrape runs. If verification cannot be completed within two minutes, or the
 site continues to deny API access, the scrape stops with an error. Previously
 failed posts can be retried by starting a scrape from their IDs.
+If 30 posts in a row fail or return empty, the scraper pauses the run. The
+gallery asks whether to retry the remaining range; the CLI asks the same
+question in the terminal.
 
 Settings live in `config.json`: `concurrency`, `delay_ms`, `data_dir`,
 `validate_images`/`validate_videos`, `sanitize_images`/`sanitize_videos`,

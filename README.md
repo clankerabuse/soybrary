@@ -2,7 +2,7 @@
 
 Web scraper and gallery server for building your own local Soyjak library.
 
-![Preview](preview%20soybrary.png)
+![Soybrary preview](preview.gif)
 
 ## Quick start
 

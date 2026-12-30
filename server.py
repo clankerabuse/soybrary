@@ -93,9 +93,10 @@ def enrich_post(post: dict) -> dict:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Warm the tag index in the background; the catalog is usable immediately."""
+    """Warm catalog counts and tags in the background on every server start."""
     logger.info("Application startup (data dir: %s)", library.DATA_DIR)
     loop = asyncio.get_running_loop()
+    count_task = loop.run_in_executor(None, _warm_catalog_count)
     index_task = loop.run_in_executor(None, search.tag_index.build)
     try:
         yield
@@ -103,6 +104,7 @@ async def lifespan(app: FastAPI):
         if _scrape_task and not _scrape_task.done():
             scrape_job.cancel()
             await _scrape_task
+        count_task.cancel()
         index_task.cancel()
         if _event_forwarder is not None:
             _event_forwarder.cancel()
@@ -180,6 +182,16 @@ def catalog_total(plan: search.CatalogQuery, conn) -> int:
     total = conn.execute(plan.count_sql, plan.params).fetchone()[0]
     search.store_count(plan.cache_key, total)
     return total
+
+
+def _warm_catalog_count():
+    """Count completed library posts without waiting for a scrape or browser request."""
+    try:
+        conn = read_connection()
+        total = catalog_total(search.build_query("", conn), conn)
+        logger.info("Library contains %s completed posts", total)
+    except sqlite3.Error:
+        logger.exception("Could not count library posts at startup")
 
 
 @app.get("/api/count")

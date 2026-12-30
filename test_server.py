@@ -72,6 +72,12 @@ class ServerTestCase(unittest.TestCase):
 
 
 class TestCatalog(ServerTestCase):
+    def test_startup_warms_full_library_count(self):
+        search.invalidate_counts()
+        server._warm_catalog_count()
+        plan = search.build_query("", library.read_connection())
+        self.assertEqual(search.cached_count(plan.cache_key), 4)
+
     def test_count_endpoint_matches_catalog(self):
         for query in ("", "gapejak", "id:9001", "uploader:anon1", "missing"):
             response = self.client.get("/api/count", params={"q": query})

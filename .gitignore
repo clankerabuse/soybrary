@@ -76,3 +76,12 @@ venv.bak/
 # Project specific ignores
 session.json
 data/
+
+# Local attachments, desktop files and environment settings
+.codex-attachments/
+Thumbs.db
+.DS_Store
+.env.*
+!.env.example
+# Alternate full-size demo
+/soybrary.gif

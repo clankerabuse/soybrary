@@ -865,7 +865,8 @@ header {
 @media (max-width: 600px) {
     .header-inner { gap: 10px; padding: 0 12px; }
     .wordmark span:last-child { display: none; }
-    .stats { display: none; }
+    .stats { font-size: 0.7rem; }
+    .header-actions { gap: 6px; }
 }
 
 /* ─── Toast ──────────────────────────────────────────────────────────────────── */
